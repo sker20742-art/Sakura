@@ -1,0 +1,483 @@
+# Sakura VPN: положите этот файл в репозиторий GitHub по пути .github/workflows/build.yml
+# Он сам создаёт Android-проект и собирает APK.
+# Запуск: вкладка Actions -> Build APK -> Run workflow. Готовый APK скачайте в разделе Artifacts.
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'__FILE_END__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.myvpn"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.myvpn"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("com.wireguard.android:tunnel:1.0.20230706")
+          }
+          __FILE_END__
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'__FILE_END__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_sakura"
+                  android:label="Sakura VPN"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          __FILE_END__
+          mkdir -p 'app/src/main/java/com/example/myvpn'
+          cat > 'app/src/main/java/com/example/myvpn/MainActivity.kt' <<'__FILE_END__'
+          package com.example.myvpn
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import com.wireguard.android.backend.GoBackend
+          import com.wireguard.android.backend.Tunnel
+          import com.wireguard.config.Config
+          import java.io.BufferedReader
+          import java.io.StringReader
+
+          class MainActivity : Activity() {
+
+              companion object {
+                  private const val REQ_VPN = 1
+                  private const val REQ_FILE = 2
+
+                  private var instance: GoBackend? = null
+                  private var listener: ((Tunnel.State) -> Unit)? = null
+
+                  // Один туннель на всё приложение, не привязан к Activity
+                  private val tunnel = object : Tunnel {
+                      override fun getName() = "wg0"
+                      override fun onStateChange(newState: Tunnel.State) {
+                          listener?.invoke(newState)
+                      }
+                  }
+              }
+
+              private val plum = Color.parseColor("#6A1B4D")
+              private val pink = Color.parseColor("#F06292")
+              private val deepPink = Color.parseColor("#C2185B")
+              private val border = Color.parseColor("#F48FB1")
+
+              private lateinit var status: TextView
+              private lateinit var configInput: EditText
+              private lateinit var toggle: Button
+
+              private fun backend(): GoBackend =
+                  instance ?: GoBackend(applicationContext).also { instance = it }
+
+              private fun prefs() = getSharedPreferences("vpn", MODE_PRIVATE)
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun rounded(fill: Int, radius: Int, stroke: Int? = null): GradientDrawable =
+                  GradientDrawable().apply {
+                      setColor(fill)
+                      cornerRadius = dp(radius).toFloat()
+                      if (stroke != null) setStroke(dp(1), stroke)
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  window.statusBarColor = Color.parseColor("#FFF5F8")
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+
+                  val sky = GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM,
+                      intArrayOf(
+                          Color.parseColor("#FFF5F8"),
+                          Color.parseColor("#FFD3E2"),
+                          Color.parseColor("#F8A9C5")
+                      )
+                  )
+                  val frame = FrameLayout(this).apply { background = sky }
+
+                  val title = TextView(this).apply {
+                      text = "🌸 Sakura VPN"
+                      textSize = 30f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(plum)
+                      gravity = Gravity.CENTER
+                  }
+
+                  val subtitle = TextView(this).apply {
+                      text = "Лёгкий, как лепесток на ветру"
+                      textSize = 14f
+                      setTextColor(Color.parseColor("#A0527A"))
+                      gravity = Gravity.CENTER
+                  }
+
+                  status = TextView(this).apply {
+                      textSize = 20f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(plum)
+                      gravity = Gravity.CENTER
+                      setPadding(dp(16), dp(14), dp(16), dp(14))
+                      background = rounded(Color.parseColor("#E6FFFFFF"), 20, border)
+                  }
+
+                  configInput = EditText(this).apply {
+                      hint = "Вставьте содержимое client1.conf или выберите файл"
+                      setHintTextColor(Color.parseColor("#C48BA5"))
+                      setTextColor(Color.parseColor("#4A1238"))
+                      textSize = 13f
+                      inputType = InputType.TYPE_CLASS_TEXT or
+                          InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                          InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                      gravity = Gravity.TOP or Gravity.START
+                      minLines = 8
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                      background = rounded(Color.parseColor("#E6FFFFFF"), 16, border)
+                      setText(prefs().getString("config", ""))
+                  }
+
+                  val pick = Button(this).apply {
+                      text = "Выбрать файл .conf"
+                      isAllCaps = false
+                      setTextColor(deepPink)
+                      minimumHeight = dp(52)
+                      background = rounded(Color.parseColor("#F2FFFFFF"), 28, border)
+                      setOnClickListener { pickFile() }
+                  }
+
+                  toggle = Button(this).apply {
+                      isAllCaps = false
+                      textSize = 18f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.WHITE)
+                      minimumHeight = dp(56)
+                      setOnClickListener { onToggle() }
+                  }
+
+                  val content = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(36), dp(20), dp(24))
+                  }
+
+                  fun add(view: View, top: Int) {
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(top)
+                      content.addView(view, lp)
+                  }
+                  add(title, 0)
+                  add(subtitle, 4)
+                  add(status, 28)
+                  add(configInput, 16)
+                  add(pick, 12)
+                  add(toggle, 10)
+
+                  frame.addView(
+                      PetalsView(this),
+                      FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                  )
+                  frame.addView(
+                      ScrollView(this).apply { addView(content) },
+                      FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                  )
+                  setContentView(frame)
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  listener = { state -> runOnUiThread { showState(state) } }
+                  refresh()
+              }
+
+              override fun onStop() {
+                  listener = null
+                  super.onStop()
+              }
+
+              private fun refresh() {
+                  val state = try {
+                      backend().getState(tunnel)
+                  } catch (e: Exception) {
+                      Tunnel.State.DOWN
+                  }
+                  showState(state)
+              }
+
+              private fun showState(state: Tunnel.State) {
+                  val up = state == Tunnel.State.UP
+                  status.text = if (up) "🌸 Подключено" else "🍃 Отключено"
+                  toggle.text = if (up) "Отключить" else "Подключить"
+                  toggle.background = rounded(if (up) deepPink else pink, 28)
+              }
+
+              private fun onToggle() {
+                  if (backend().getState(tunnel) == Tunnel.State.UP) {
+                      setTunnelState(Tunnel.State.DOWN, null)
+                      return
+                  }
+                  val text = configInput.text.toString().trim()
+                  if (text.isEmpty()) {
+                      status.text = "Сначала вставьте конфиг"
+                      return
+                  }
+                  prefs().edit().putString("config", text).apply()
+
+                  val intent = VpnService.prepare(this)
+                  if (intent != null) {
+                      startActivityForResult(intent, REQ_VPN)
+                  } else {
+                      setTunnelState(Tunnel.State.UP, text)
+                  }
+              }
+
+              private fun setTunnelState(state: Tunnel.State, configText: String?) {
+                  Thread {
+                      try {
+                          val config = configText?.let { Config.parse(BufferedReader(StringReader(it))) }
+                          backend().setState(tunnel, state, config)
+                          runOnUiThread { refresh() }
+                      } catch (e: Exception) {
+                          runOnUiThread {
+                              status.text = "Ошибка: ${e.message ?: e.javaClass.simpleName}"
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun pickFile() {
+                  val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "*/*"
+                  }
+                  startActivityForResult(intent, REQ_FILE)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  when (requestCode) {
+                      REQ_VPN -> {
+                          if (resultCode == RESULT_OK) {
+                              setTunnelState(Tunnel.State.UP, prefs().getString("config", ""))
+                          } else {
+                              status.text = "Нет разрешения на VPN"
+                          }
+                      }
+                      REQ_FILE -> {
+                          val uri = data?.data
+                          if (resultCode == RESULT_OK && uri != null) {
+                              try {
+                                  val text = contentResolver.openInputStream(uri)
+                                      ?.bufferedReader()?.use { it.readText() } ?: ""
+                                  configInput.setText(text.trim())
+                              } catch (e: Exception) {
+                                  status.text = "Не удалось прочитать файл"
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          __FILE_END__
+          mkdir -p 'app/src/main/java/com/example/myvpn'
+          cat > 'app/src/main/java/com/example/myvpn/PetalsView.kt' <<'__FILE_END__'
+          package com.example.myvpn
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.view.View
+          import kotlin.math.sin
+          import kotlin.random.Random
+
+          /** Падающие лепестки сакуры на весь экран. */
+          class PetalsView(context: Context) : View(context) {
+
+              private class Petal(
+                  var x: Float, var y: Float, var size: Float, var speed: Float,
+                  var sway: Float, var phase: Float, var rot: Float, var rotSpeed: Float,
+                  var color: Int
+              )
+
+              private val petals = ArrayList<Petal>()
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val path = Path()
+              private var last = 0L
+
+              private val palette = intArrayOf(
+                  Color.parseColor("#F8BBD0"),
+                  Color.parseColor("#F48FB1"),
+                  Color.parseColor("#FCE4EC"),
+                  Color.parseColor("#F06292")
+              )
+
+              private fun spawn(p: Petal, anywhere: Boolean) {
+                  val d = resources.displayMetrics.density
+                  p.size = (6 + Random.nextFloat() * 8) * d
+                  p.x = Random.nextFloat() * width
+                  p.y = if (anywhere) Random.nextFloat() * height else -p.size * 2
+                  p.speed = (30 + Random.nextFloat() * 50) * d
+                  p.sway = (15 + Random.nextFloat() * 30) * d
+                  p.phase = Random.nextFloat() * 6.28f
+                  p.rot = Random.nextFloat() * 360f
+                  p.rotSpeed = (Random.nextFloat() - 0.5f) * 120f
+                  p.color = palette[Random.nextInt(palette.size)]
+              }
+
+              override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                  super.onSizeChanged(w, h, oldw, oldh)
+                  petals.clear()
+                  if (w > 0 && h > 0) {
+                      repeat(26) {
+                          val p = Petal(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0)
+                          spawn(p, true)
+                          petals.add(p)
+                      }
+                  }
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val now = System.nanoTime()
+                  val dt = if (last == 0L) 0.016f else ((now - last) / 1_000_000_000f).coerceAtMost(0.05f)
+                  last = now
+
+                  for (p in petals) {
+                      p.y += p.speed * dt
+                      p.phase += dt
+                      p.x += sin(p.phase) * p.sway * dt
+                      p.rot += p.rotSpeed * dt
+                      if (p.y > height + p.size * 2) spawn(p, false)
+
+                      paint.color = p.color
+                      paint.alpha = 190
+                      canvas.save()
+                      canvas.translate(p.x, p.y)
+                      canvas.rotate(p.rot)
+                      val s = p.size
+                      path.reset()
+                      path.moveTo(0f, -s)
+                      path.cubicTo(s * 0.9f, -s * 0.5f, s * 0.7f, s * 0.7f, 0f, s)
+                      path.cubicTo(-s * 0.7f, s * 0.7f, -s * 0.9f, -s * 0.5f, 0f, -s)
+                      path.close()
+                      canvas.drawPath(path, paint)
+                      canvas.restore()
+                  }
+                  postInvalidateOnAnimation()
+              }
+
+              override fun onDetachedFromWindow() {
+                  last = 0L
+                  super.onDetachedFromWindow()
+              }
+          }
+          __FILE_END__
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_sakura.xml' <<'__FILE_END__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+
+              <path
+                  android:fillColor="#FFF0F5"
+                  android:pathData="M12,12m-11.5,0a11.5,11.5 0 1,1 23,0a11.5,11.5 0 1,1 -23,0" />
+
+              <group android:pivotX="12" android:pivotY="12" android:rotation="0">
+                  <path android:fillColor="#F48FB1" android:pathData="M12,12 C8.5,9 8.5,4 12,2.5 C15.5,4 15.5,9 12,12 Z" />
+              </group>
+              <group android:pivotX="12" android:pivotY="12" android:rotation="72">
+                  <path android:fillColor="#F48FB1" android:pathData="M12,12 C8.5,9 8.5,4 12,2.5 C15.5,4 15.5,9 12,12 Z" />
+              </group>
+              <group android:pivotX="12" android:pivotY="12" android:rotation="144">
+                  <path android:fillColor="#F48FB1" android:pathData="M12,12 C8.5,9 8.5,4 12,2.5 C15.5,4 15.5,9 12,12 Z" />
+              </group>
+              <group android:pivotX="12" android:pivotY="12" android:rotation="216">
+                  <path android:fillColor="#F48FB1" android:pathData="M12,12 C8.5,9 8.5,4 12,2.5 C15.5,4 15.5,9 12,12 Z" />
+              </group>
+              <group android:pivotX="12" android:pivotY="12" android:rotation="288">
+                  <path android:fillColor="#F48FB1" android:pathData="M12,12 C8.5,9 8.5,4 12,2.5 C15.5,4 15.5,9 12,12 Z" />
+              </group>
+
+              <path
+                  android:fillColor="#C2185B"
+                  android:pathData="M12,12m-1.6,0a1.6,1.6 0 1,1 3.2,0a1.6,1.6 0 1,1 -3.2,0" />
+          </vector>
+          __FILE_END__
+          cat > 'build.gradle.kts' <<'__FILE_END__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+ 
